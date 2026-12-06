@@ -45,19 +45,32 @@ API、配置键、命令参数、论文名称和日志输出保留原文，便�
 ### 克隆仓库
 
 ```bash
-git clone -b zh-cn https://github.com/WangKangAandy/distributed-training-guide.git
+git clone -b zh-cn https://github.com/xallor-ai/distributed-training-guide.git
+cd distributed-training-guide
 ```
 
 ### 虚拟环境
 
+Linux / macOS:
+
 ```bash
-cd distributed-training-guide
 python3 -m venv venv
 source venv/bin/activate
 python -m pip install -U pip
 pip install -U setuptools wheel
 pip install -r requirements.txt
 pip install flash-attn --no-build-isolation
+```
+
+Windows (PowerShell):
+
+```powershell
+python -m venv venv
+.\venv\Scripts\Activate.ps1
+python -m pip install -U pip
+pip install -U setuptools wheel
+pip install -r requirements.txt
+# flash-attn 通常需要 Linux + CUDA 构建环境；Windows 可先跳过
 ```
 
 ### wandb
