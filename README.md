@@ -9,7 +9,7 @@ API、配置键、命令参数、论文名称和日志输出保留原文，便�
 - [PyTorch Conference 2025 幻灯片](https://docs.google.com/presentation/d/126BQcCJti_z3NQ7cGbm2iMBDVG7-0ekitxU3pvJ_WQw/edit?usp=sharing)
 - [NeurIPS 2024 幻灯片](https://docs.google.com/presentation/d/1ANMmkOGaruYKTvhnsAbZgI9GrdMliNvibWGuNYw6HX8/edit?usp=sharing)
 
-![分布式训练指南](images/cover.png)
+<img src="https://lambdalabs.com/hubfs/distriubuted-training-guide.png" width="400px" />
 
 想知道如何在大型集群上训练一个大神经网络？看这篇就够了。
 
@@ -18,9 +18,9 @@ API、配置键、命令参数、论文名称和日志输出保留原文，便�
 指南全部使用非常精简的标准 PyTorch 编写，模型用 `transformers`，数据用 `datasets`。分布式相关代码不再依赖其他库，全部写在 PyTorch 里。
 
 1. [第 1 章](./01-single-gpu/)：标准的因果语言模型训练脚本，在**单张 GPU** 上运行。
-2. [第 2 章](./02-distributed-data-parallel/)：使用 DDP 实现多 GPU 训练。
+2. [第 2 章](./02-distributed-data-parallel/)：把训练脚本升级为支持**多张 GPU，并使用 DDP**。
 3. [第 3 章](./03-job-launchers/)：介绍如何在多节点集群上**启动训练任务**。
-4. [第 4 章](./04-fully-sharded-data-parallel/)：把训练脚本从 DDP 升级为 **FSDP**，以更合理地使用显存。
+4. [第 4 章](./04-fully-sharded-data-parallel/)：使用 FSDP 实现参数分片训练。
 5. [第 5 章](./05-training-llama-405b/)：把训练脚本升级为可以**训练 Llama-405B**。
 6. [第 6 章](./06-tensor-parallel/)：把单卡训练脚本升级为支持**张量并行**。
 7. [第 7 章](./07-2d-parallel/)：把张量并行脚本升级为 **2D 并行（FSDP + TP）**。
@@ -45,32 +45,19 @@ API、配置键、命令参数、论文名称和日志输出保留原文，便�
 ### 克隆仓库
 
 ```bash
-git clone -b zh-cn https://github.com/xallor-ai/distributed-training-guide.git
-cd distributed-training-guide
+git clone -b zh-cn https://github.com/WangKangAandy/distributed-training-guide.git
 ```
 
 ### 虚拟环境
 
-Linux / macOS:
-
 ```bash
+cd distributed-training-guide
 python3 -m venv venv
 source venv/bin/activate
 python -m pip install -U pip
 pip install -U setuptools wheel
 pip install -r requirements.txt
 pip install flash-attn --no-build-isolation
-```
-
-Windows (PowerShell):
-
-```powershell
-python -m venv venv
-.\venv\Scripts\Activate.ps1
-python -m pip install -U pip
-pip install -U setuptools wheel
-pip install -r requirements.txt
-# flash-attn 通常需要 Linux + CUDA 构建环境；Windows 可先跳过
 ```
 
 ### wandb

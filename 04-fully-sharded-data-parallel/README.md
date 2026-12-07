@@ -1,219 +1,15 @@
-# 在 GPU 之间分片
+# 使用 FSDP 实现参数分片训练
 
-**注意：本章代码基于[第 2 章](../02-distributed-data-parallel/)的代码。**
+第 2 章用 DDP 做多 GPU 训练：每张卡一份完整模型、一份完整优化器，反向时同步梯度。模型或优化器放不进单张卡时，改用 Fully Sharded Data Parallel（FSDP）。FSDP 仍是数据并行：每张卡还是执行完整的层，只是参数、梯度和优化器状态按分片存放。执行某一层之前，各 rank 把该层参数 all-gather 回来；算完再按配置重新分片。
 
-到目前为止，我们都假设模型和优化器都能完整放进单张 GPU。因此训练时每张 GPU 都保存模型和优化器的完整副本。
-
-模型变大后这会成为问题：要么模型本身放不下，要么优化器放不下。优化器占用的显存通常是模型的 1 到 4 倍。
-
-分片（sharding）是把优化器状态、梯度和/或模型参数的**存储**分散到各张 GPU 上。**层的执行方式不会改变**。
-
-这意味着：
-
-1. FSDP 单元执行前，需要通过 all-gather 收集该单元的**完整参数**；计算后按配置重新分片。反向传播通过 reduce-scatter 归约并分片梯度，优化器使用本地参数分片及对应状态更新。
-
-   > 译注：原文把梯度和优化器状态也列为每层需要完整收集的对象，这不符合 [FSDP2 的工作方式](https://docs.pytorch.org/docs/stable/distributed.fsdp.fully_shard.html)。启用 CPU offload 时，优化器更新在 CPU 上执行。
-2. 每层前后的取消分片和重新分片都有同步成本。
-3. 分片不会降低最大一层的峰值显存占用。
-
-分片是一种**数据并行**技术，**不是**模型并行、张量并行或流水线并行。
-
-## PyTorch FullyShardedDataParallel（FSDP）
-
-![FSDP 前向：all-gather、计算、再分片](images/overview.png)
-
-从高层看，FSDP 的工作方式是：
-
-- 构造时：
-    - 分片模型参数，每个 rank 只保留自己的分片。
-- 前向路径：
-    - 执行 all_gather，从所有 rank 收集分片，恢复这个 FSDP 单元的完整参数。
-    - 执行前向计算。
-    - 丢弃刚刚收集到的参数分片。
-- 反向路径：
-    - 执行 all_gather，从所有 rank 收集分片，恢复这个 FSDP 单元的完整参数。
-    - 执行反向计算。
-    - 执行 reduce_scatter 同步梯度。
-    - 丢弃参数。
-
-PyTorch 文档中的流程说明：
-
-![FSDP 前向与反向流程](images/fsdp-workflow.png)
-
-参考资料：
-
-- [FSDP 文档](https://pytorch.org/docs/stable/fsdp.html)
-- [FSDP 教程](https://pytorch.org/tutorials/intermediate/FSDP_tutorial.html)
-
-### 延迟初始化：`meta` 设备
-
-[meta 设备文档](https://pytorch.org/docs/stable/meta.html)
-
-meta 设备完全不分配内存，因此模型初始化极快。FSDP 使用它，是因为我们希望分片完成之后再初始化权重。
-
-```python
-with torch.device("meta"):
-    model = AutoModelForCausalLM.from_config(config, dtype=dtype)
+```text
+04-fully-sharded-data-parallel/
+├── train_llm.py    # 进程组、FSDP 分片、训练循环
+├── data.py         # 加载 / 分词 / 切块（与第 2 章同构）
+└── checkpoint.py   # 实验目录、分片检查点的保存与恢复
 ```
 
-### 给 meta 模型分片
-
-这里使用 PyTorch 的 FSDP2 API：[fully_shard()](https://docs.pytorch.org/docs/main/distributed.fsdp.fully_shard.html)。
-
-它会把仍位于 meta 设备上的模型拆分到所有 GPU。
-
-```python
-fsdp_config = dict(
-    reshard_after_forward=True,
-    offload_policy=CPUOffloadPolicy() if args.cpu_offload else None,
-)
-for decoder in model.model.layers:
-    fully_shard(decoder, **fsdp_config)
-fully_shard(model, **fsdp_config)
-```
-
-这里有一个重要细节：分片应用在**解码器层**这一级。这有什么影响？
-
-**`fully_shard()` 会在你放置它的位置插入一次 all-gather。**
-
-因此，每个解码器层执行前都会对该层做一次 all-gather。如果希望 all-gather 发生在其他位置，就需要以不同方式调用 `fully_shard()`。
-
-#### 参数何时重新分片
-
-如顶部图所示，参数通常在前向结束后立即重新分片。这是标准做法，因为前向过程中可以节省更多 GPU 显存。
-
-如果设置 `reshard_after_forward=False`，则要等到反向传播结束后才重新分片。
-
-#### <a id="cpu-offload"></a>CPU 卸载
-
-摘自 [CPUOffloadPolicy 文档](https://docs.pytorch.org/docs/stable/distributed.fsdp.fully_shard.html#torch.distributed.fsdp.CPUOffloadPolicy)：
-
-> 这个卸载策略会把参数、梯度和优化器状态卸载到 CPU。
-
-这个选项会**大幅**降低显存需求，但代价是大量计算和内存带宽。前向和反向仍在 GPU 上运行，然后梯度被卸载到 CPU，优化器也在 CPU 上运行：
-
-> 反向传播时，分片梯度会从设备复制到主机，并且 **`optimizer.step()` 在 CPU 上运行**，使用的是 CPU 上的优化器状态。
-
-注意：CPU offload **不会消除单个 FSDP 单元计算时完整参数和中间激活的显存需求**。不过，常驻 GPU 的分片状态减少后，总峰值显存仍可能下降。
-
-> 译注：原文“不会降低峰值 GPU 显存”的说法过于绝对；这里区分单层计算所需显存与整个训练过程的总峰值。
-
-### 初始化模型
-
-先用 `to_empty` 分配内存，再用标准的 `reset_parameters()` 重置所有参数：
-
-```python
-model.to_empty(device="cpu" if args.cpu_offload else device)
-model.apply(
-    lambda m: m.reset_parameters() if hasattr(m, "reset_parameters") else None
-)
-```
-
-注意：RotaryEmbedding 等模块拥有的是 buffer 而不是 parameter。`to_empty()` 会释放它们，但 `reset_parameters()` 不会重置它们，必须手动处理：
-
-```python
-from transformers.models.llama.modeling_llama import LlamaRMSNorm, LlamaRotaryEmbedding
-
-def reset_rope(self: LlamaRotaryEmbedding):
-    self.inv_freq, self.attention_scaling = self.rope_init_fn(
-        self.config, self.inv_freq.device
-    )
-    self.original_inv_freq = self.inv_freq
-
-
-LlamaRMSNorm.reset_parameters = lambda self: torch.nn.init.ones_(self.weight)
-LlamaRotaryEmbedding.reset_parameters = reset_rope
-```
-
-### 分片检查点
-
-模型参数可能分布在多张 GPU 上，因此保存检查点的方式也要改变。最快、显存开销最低的是分片检查点：每张 GPU 只保存自己当前持有的分片。我们推荐使用分片检查点。
-
-需要的导入如下：
-
-```python
-from torch.distributed.checkpoint.state_dict import (
-    get_state_dict,
-    set_state_dict,
-    StateDictOptions,
-)
-from torch.distributed.checkpoint import load, save
-```
-
-另外要配置 [StateDictOptions](https://pytorch.org/docs/stable/distributed.checkpoint.html#torch.distributed.checkpoint.state_dict.StateDictOptions)，因为多处都会使用它：
-
-```python
-# NOTE: full_state_dict=False 表示保存分片检查点。
-ckpt_opts = StateDictOptions(full_state_dict=False, cpu_offload=True)
-```
-
-如果设置 `full_state_dict=True`，保存的就是完整状态字典。
-
-#### 保存分片检查点
-
-与普通检查点明显不同的是，**每个 rank 都必须保存**。因为这是分片检查点，需要收集每个 rank 的分片。
-
-```python
-if state["global_step"] % args.ckpt_freq == 0:
-    dist.barrier()
-    # NOTE: 必须在所有 rank 上调用
-    sharded_model_state, sharded_optimizer_state = get_state_dict(
-        model, optimizer, options=ckpt_opts
-    )
-    save(
-        dict(model=sharded_model_state, optimizer=sharded_optimizer_state),
-        checkpoint_id=exp_dir / "checkpoint",
-    )
-```
-
-[torch.distributed.checkpoint.state_dict.get_state_dict()](https://pytorch.org/docs/stable/distributed.checkpoint.html#torch.distributed.checkpoint.state_dict.get_state_dict) 接收普通模型和优化器，并提取包含分片检查点的状态字典。
-
-然后调用 [torch.distributed.checkpoint.state_dict_saver.save()](https://pytorch.org/docs/stable/distributed.checkpoint.html#torch.distributed.checkpoint.state_dict_saver.save) 保存这个分片检查点。
-
-运行结束后，指定目录中会为每个 rank 生成一个文件。
-
-#### 加载分片检查点
-
-加载分片检查点稍微复杂一些，因为需要在检查点的不同格式之间来回转换。
-
-首先，像保存时一样调用 [torch.distributed.checkpoint.state_dict.get_state_dict()](https://pytorch.org/docs/stable/distributed.checkpoint.html#torch.distributed.checkpoint.state_dict.get_state_dict)。它会按保存时的方式构造分片检查点字典：
-
-```python
-sharded_model_state, sharded_optimizer_state = get_state_dict(
-    model, optimizer, options=ckpt_opts
-)
-```
-
-接着调用与 save 相对的 [torch.distributed.checkpoint.state_dict_loader.load()](https://pytorch.org/docs/stable/distributed.checkpoint.html#torch.distributed.checkpoint.state_dict_loader.load)。此时分片状态字典会包含之前保存的内容。
-
-```python
-load(
-    dict(model=sharded_model_state, optimizer=sharded_optimizer_state),
-    checkpoint_id=exp_dir / "checkpoint",
-)
-```
-
-最后，用 [torch.distributed.checkpoint.state_dict.set_state_dict()](https://pytorch.org/docs/stable/distributed.checkpoint.html#torch.distributed.checkpoint.state_dict.set_state_dict) 把这些分片检查点应用到实际模型参数：
-
-```python
-set_state_dict(
-    model,
-    optimizer,
-    model_state_dict=sharded_model_state,
-    optim_state_dict=sharded_optimizer_state,
-    options=ckpt_opts,
-)
-```
-
-#### 把分片检查点转换成完整状态字典检查点
-
-如果要在格式之间转换，例如从分片格式转换为完整状态字典，PyTorch 已经提供了相应工具。指南在这里：
-
-https://pytorch.org/tutorials/recipes/distributed_checkpoint_recipe.html#formats
-
-## 运行命令
-
-命令与平常相同：
+本章沿用第 2 章的启动方式。`torchrun`、`RANK` / `LOCAL_RANK` / `WORLD_SIZE`、`--redirects`、`OMP_NUM_THREADS`、`TORCHELASTIC_ERROR_FILE` 的含义见[第 2 章](../02-distributed-data-parallel/)。本章新增 `--cpu-offload`：把参数、梯度和优化器状态卸到 CPU，`optimizer.step()` 在 CPU 上执行，前向和反向仍在 GPU 上。
 
 ```bash
 cd distributed-training-guide/04-fully-sharded-data-parallel
@@ -228,3 +24,139 @@ torchrun --nproc-per-node gpu \
     -m openai-community/gpt2 \
     --cpu-offload
 ```
+
+训练阶段用 `local_files_only=True` 读取已经准备好的 config、tokenizer 和数据集。`from_config` 按配置随机初始化，不加载预训练权重。多机时的镜像和共享挂载见第 2 章第 7 节。
+
+## 1. 一层参数怎么分片
+
+以一个 FSDP 单元（本章是一个 decoder 层）为例：
+
+1. 平时每个 rank 只持有该层参数的一片。
+2. 前向前 all-gather，拼回这一层的完整参数，做前向，然后重新分片。
+3. 反向前再次 all-gather，做反向，再用 reduce-scatter 把梯度按分片归约回去。
+4. 优化器用本地参数分片和对应的优化器状态更新。
+
+![FSDP 前向：all-gather、计算、再分片](images/overview.png)
+
+这张图按逻辑顺序画一层的前向：分片参数 → all-gather → forward → 重新分片。反向在同一单元上再收集一次参数，并用 reduce-scatter 同步梯度。
+
+![FSDP 前向与反向流程](images/fsdp-workflow.png)
+
+分片省的是「每张卡常驻一份完整模型」的显存。正在计算的那一层仍要放下完整参数和中间激活，所以最大一层的峰值显存还在。`reshard_after_forward=True` 时，前向一结束就把参数重新切开，后面的层计算时不必同时留着前面各层的完整参数。
+
+全局 batch 与第 2 章相同：`drop_last` 且没有梯度累积时，全局 batch = 每进程 `batch_size` × `world_size`。
+
+## 2. 使用 FSDP 改造训练代码
+
+下面的 diff 对照[第 2 章](../02-distributed-data-parallel/)：`-` 是 DDP 脚本里的写法，`+` 是本章改动。数据加载、`DistributedSampler` 和 `set_epoch` 与第 2 章相同，不重复展开。完整脚本见同目录的 `train_llm.py`。
+
+### 2.1 在 meta 设备上创建模型
+
+meta 设备不分配存储，建模块结构很快。FSDP 先在这个空结构上切分片，再按分片分配内存、填初始权重。
+
+```diff
+-with device:
++with torch.device("meta"):
+     config = AutoConfig.from_pretrained(
+         args.model_name, local_files_only=True, use_cache=False
+     )
+     model = AutoModelForCausalLM.from_config(config, dtype=dtype)
+```
+
+### 2.2 按层调用 `fully_shard`
+
+每调用一次 `fully_shard`，就会在这个模块执行前插入一次 all-gather。本章打在每个 decoder 层上，根模块再包一次，用来收集 embedding、最终 norm 和 lm_head。
+
+```diff
+-from torch.nn.parallel import DistributedDataParallel
++from torch.distributed.fsdp import fully_shard, CPUOffloadPolicy, MixedPrecisionPolicy
+
+-model = DistributedDataParallel(
+-    model, device_ids=[local_rank], bucket_cap_mb=500, gradient_as_bucket_view=True
+-)
++fsdp_config = dict(
++    reshard_after_forward=True,
++    offload_policy=CPUOffloadPolicy() if args.cpu_offload else None,
++    mp_policy=MixedPrecisionPolicy(param_dtype=dtype, reduce_dtype=torch.float32),
++)
++for decoder in model.model.layers:
++    fully_shard(decoder, **fsdp_config)
++fully_shard(model, **fsdp_config)
+```
+
+- `reshard_after_forward=True`：该层前向结束后立刻重新分片。设为 `False` 时，参数会留到反向结束再切开。
+- `mp_policy`：参数以 bf16 参与计算，梯度归约用 fp32。
+- `offload_policy`：传入 `CPUOffloadPolicy()` 时，常驻状态在 CPU，优化器更新也在 CPU。
+
+### 2.3 分配存储并初始化
+
+`to_empty` 按当前分片在目标设备上拿出空存储。CPU offload 时设备是 CPU，否则是本进程的 GPU。`reset_parameters()` 再把权重填上。
+
+```python
+model.to_empty(device="cpu" if args.cpu_offload else device)
+model.apply(
+    lambda m: m.reset_parameters() if hasattr(m, "reset_parameters") else None
+)
+```
+
+RoPE 的 `inv_freq` 和 `LlamaRMSNorm` 的 weight 是 buffer。`to_empty` 会清掉它们，模块自带的 `reset_parameters` 不会重建，所以脚本为这两类模块补了 `reset_parameters`，再交给上面的 `apply`。
+
+### 2.4 优化器
+
+参数已经由 FSDP 切开，AdamW 直接挂在本地参数上，优化器状态跟着这些分片走。第 2 章的 `ZeroRedundancyOptimizer` 在这里拿掉。CPU offload 时优化器在 CPU 上更新，`fused` 关掉。
+
+```diff
+-optimizer = ZeroRedundancyOptimizer(
+-    model.parameters(),
+-    optimizer_class=torch.optim.AdamW,
+-    lr=args.lr,
+-    fused=True,
+-)
++optimizer = torch.optim.AdamW(
++    model.parameters(),
++    lr=args.lr,
++    fused=not args.cpu_offload,
++)
+```
+
+### 2.5 一步训练
+
+取 batch 之前调用 `unshard()`，先把当前参数 all-gather 到计算设备，和 CPU 到 GPU 的拷贝重叠。反向由 FSDP 在该单元上收集参数并 reduce-scatter 梯度。`optimizer.step()` 使用已经按分片归约好的梯度。
+
+```python
+model.unshard()
+batch = {k: v.to(device=device, non_blocking=True) for k, v in batch.items()}
+outputs = model(**batch)
+outputs.loss.backward()
+optimizer.step()
+lr_scheduler.step()
+optimizer.zero_grad(set_to_none=not args.cpu_offload)
+```
+
+CPU offload 时梯度还要拷回主机，`zero_grad` 保留梯度张量；未开启时 `set_to_none=True`，把 `.grad` 置成 `None` 以释放显存。PyTorch 2.0 起这个参数的默认值就是 `True`。
+
+### 2.6 分片检查点
+
+`StateDictOptions(full_state_dict=False)` 表示每个 rank 只处理自己的参数分片和优化器分片。`get_state_dict`、`save`、`load`、`set_state_dict` 都要所有 rank 一起调用。学习率调度器和 `state.json` 是单份文件，由 rank 0 写入。`dist.barrier()` 的含义见第 2 章 5.5：写完再一起往下走。
+
+```diff
+-optimizer.consolidate_state_dict()
+-if rank == 0:
+-    save_checkpoint(exp_dir, model, optimizer, lr_scheduler, state)
+-dist.barrier()
++save_sharded_checkpoint(
++    exp_dir, model, optimizer, lr_scheduler, state, ckpt_opts, rank=rank
++)
++dist.barrier()
+```
+
+目录里会为每个 rank 放一份分片文件，外加 rank 0 写的 `lr_scheduler.pt` 和 `state.json`。续训时各 rank 读回自己的模型分片和优化器分片，并读同一份调度器状态。
+
+`full_state_dict=True` 时得到的是汇总后的完整状态字典。分片格式和完整格式之间的转换见 [PyTorch 分布式检查点说明](https://pytorch.org/tutorials/recipes/distributed_checkpoint_recipe.html#formats)。
+
+## 3. 本章小结
+
+- 本章在第 2 章的多进程训练上，用 FSDP 把参数和优化器状态按层切开存放。
+- `fully_shard` 打在 decoder 层和根模块上：计算前 all-gather，前向默认结束后重新分片，反向上 reduce-scatter 梯度。
+- 检查点保存各 rank 的参数分片和优化器分片，续训时按分片载回。
+- `--cpu-offload` 把常驻状态和优化器更新放到 CPU，正在计算的那一层仍要在 GPU 上放下完整参数和激活。
