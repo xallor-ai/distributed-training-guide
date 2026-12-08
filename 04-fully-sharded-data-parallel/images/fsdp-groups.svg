@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="280" viewBox="0 0 960 280">
+<rect width="960" height="280" rx="12" fill="#f5f8fc"/>
+<g font-family="Arial, Microsoft YaHei, sans-serif" text-anchor="middle" fill="#183153">
+<text x="480" y="36" font-size="23" font-weight="bold">FSDP2：自底向上建立参数分组</text>
+<rect x="25" y="65" width="910" height="180" rx="12" fill="none" stroke="#7598b9" stroke-width="2"/>
+<text x="480" y="95" font-size="18">根模型：接管 embedding、最终 norm、输出层的参数</text>
+<g fill="#dceafb" stroke="#7598b9"><rect x="50" y="125" width="180" height="70" rx="8"/><rect x="275" y="125" width="180" height="70" rx="8"/><rect x="500" y="125" width="180" height="70" rx="8"/><rect x="725" y="125" width="180" height="70" rx="8"/></g>
+<g font-size="18"><text x="140" y="153">Decoder block 0</text><text x="140" y="180">独立参数组</text><text x="365" y="153">Decoder block 1</text><text x="365" y="180">独立参数组</text><text x="590" y="163">……</text><text x="815" y="153">Decoder block L−1</text><text x="815" y="180">独立参数组</text></g>
+<text x="480" y="225" font-size="16">根分组排除已由子模块管理的参数；各组内的参数分别沿第 0 维分片</text>
+</g></svg>
